@@ -1,0 +1,13 @@
+version = 1
+
+[[annotations]]
+path = ["README.md", "DESIGN.md", "REUSE.toml", ".gitignore"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Smech <smech@smech.xyz>"
+SPDX-License-Identifier = "GPL-2.0-or-later"
+
+[[annotations]]
+path = "patches/**"
+precedence = "aggregate"
+SPDX-FileCopyrightText = ["2026 Smech <smech@smech.xyz>", "KDE contributors (KWin)"]
+SPDX-License-Identifier = "GPL-2.0-or-later"
