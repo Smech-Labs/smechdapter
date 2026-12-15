@@ -1,0 +1,1654 @@
+diff --git a/src/backends/CMakeLists.txt b/src/backends/CMakeLists.txt
+index e94a1c6..b70e610 100644
+--- a/src/backends/CMakeLists.txt
++++ b/src/backends/CMakeLists.txt
+@@ -1,6 +1,7 @@
+ add_subdirectory(drm)
+ add_subdirectory(fakeinput)
+ add_subdirectory(libinput)
++add_subdirectory(smechdapter)
+ add_subdirectory(virtual)
+ add_subdirectory(wayland)
+ if (X11_XCB_FOUND)
+diff --git a/src/backends/smechdapter/CMakeLists.txt b/src/backends/smechdapter/CMakeLists.txt
+new file mode 100755
+index 0000000..e0b5e61
+--- /dev/null
++++ b/src/backends/smechdapter/CMakeLists.txt
+@@ -0,0 +1,13 @@
++# SPDX-FileCopyrightText: 2026 Smech <smech@smech.xyz>
++# SPDX-License-Identifier: GPL-2.0-or-later
++target_sources(kwin PRIVATE
++    smechdapter_backend.cpp
++    smechdapter_buffer.cpp
++    smechdapter_egl_backend.cpp
++    smechdapter_hybris.cpp
++    smechdapter_logging.cpp
++    smechdapter_output.cpp
++)
++find_package(PkgConfig REQUIRED)
++pkg_check_modules(HYBRIS_HWC2 REQUIRED IMPORTED_TARGET GLOBAL libhwc2 hwcomposer-egl hybris-egl-platform)
++target_link_libraries(kwin PRIVATE PkgConfig::HYBRIS_HWC2)
+diff --git a/src/backends/smechdapter/smechdapter_backend.cpp b/src/backends/smechdapter/smechdapter_backend.cpp
+new file mode 100755
+index 0000000..5c7951f
+--- /dev/null
++++ b/src/backends/smechdapter/smechdapter_backend.cpp
+@@ -0,0 +1,85 @@
++/*
++    SPDX-FileCopyrightText: 2026 Smech <smech@smech.xyz>
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#include "smechdapter_backend.h"
++
++#include "core/gpumanager.h"
++#include "core/renderdevice.h"
++#include "opengl/egldisplay.h"
++#include "smechdapter_egl_backend.h"
++#include "smechdapter_hybris.h"
++#include "smechdapter_logging.h"
++#include "smechdapter_output.h"
++
++#include <epoxy/egl.h>
++
++#include <cstdlib>
++
++namespace KWin
++{
++
++SmechdapterBackend::SmechdapterBackend(QObject *parent)
++    : OutputBackend(parent)
++{
++}
++
++SmechdapterBackend::~SmechdapterBackend()
++{
++    if (m_output) {
++        m_output->unref();
++    }
++}
++
++bool SmechdapterBackend::initialize()
++{
++    m_hybris = SmechdapterHybris::create();
++    if (!m_hybris) {
++        qCWarning(KWIN_SMECHDAPTER) << "Could not bring up the libhybris display";
++        return false;
++    }
++
++    // libhybris' EGL picks its platform from this variable when it is first used. The process also has
++    // to load libhybris' libEGL/libGLESv2 (LD_LIBRARY_PATH=/usr/lib64/libhybris-gl), not libglvnd's.
++    setenv("EGL_PLATFORM", "hwcomposer", 0);
++
++    // KWin normally finds its render devices through DRM. There is none here, so wrap the Android
++    // EGL display in a RenderDevice (core patch) and register it ourselves.
++    auto eglDisplay = EglDisplay::create(eglGetDisplay(EGL_DEFAULT_DISPLAY), nullptr);
++    if (!eglDisplay) {
++        qCWarning(KWIN_SMECHDAPTER) << "libhybris EGL display could not be initialized";
++        return false;
++    }
++    GpuManager::self()->addDevice(std::make_unique<RenderDevice>(std::move(eglDisplay), QStringLiteral("libhybris")));
++
++    m_output = new SmechdapterOutput(this);
++    m_output->init(m_hybris->pixelSize(), m_hybris->physicalSizeInMM(), m_hybris->refreshRateMilliHz());
++    m_output->startVsync();
++    Q_EMIT outputAdded(m_output);
++    Q_EMIT outputsQueried();
++    return true;
++}
++
++QList<CompositingType> SmechdapterBackend::supportedCompositors() const
++{
++    return {OpenGLCompositing};
++}
++
++std::unique_ptr<EglBackend> SmechdapterBackend::createOpenGLBackend(RenderDevice *renderDevice)
++{
++    return std::make_unique<SmechdapterEglBackend>(this, renderDevice);
++}
++
++QList<BackendOutput *> SmechdapterBackend::outputs() const
++{
++    return m_output ? QList<BackendOutput *>{m_output} : QList<BackendOutput *>{};
++}
++
++SmechdapterHybris *SmechdapterBackend::hybris() const
++{
++    return m_hybris.get();
++}
++
++} // namespace KWin
++
++#include "moc_smechdapter_backend.cpp"
+diff --git a/src/backends/smechdapter/smechdapter_backend.h b/src/backends/smechdapter/smechdapter_backend.h
+new file mode 100755
+index 0000000..2dd5852
+--- /dev/null
++++ b/src/backends/smechdapter/smechdapter_backend.h
+@@ -0,0 +1,45 @@
++/*
++    SPDX-FileCopyrightText: 2026 Smech <smech@smech.xyz>
++    SPDX-License-Identifier: GPL-2.0-or-later
++    Based on the virtual backend: SPDX-FileCopyrightText: 2015 Martin Gräßlin <mgraesslin@kde.org>
++*/
++#pragma once
++
++#include "core/backendoutput.h"
++#include "core/outputbackend.h"
++
++#include <memory>
++
++namespace KWin
++{
++
++class SmechdapterHybris;
++class SmechdapterOutput;
++
++/**
++ * Output backend for Android-vendor devices that run through libhybris.
++ * One built-in display, rendered to an HWC2 native window.
++ */
++class KWIN_EXPORT SmechdapterBackend : public OutputBackend
++{
++    Q_OBJECT
++
++public:
++    explicit SmechdapterBackend(QObject *parent = nullptr);
++    ~SmechdapterBackend() override;
++
++    bool initialize() override;
++
++    std::unique_ptr<EglBackend> createOpenGLBackend(RenderDevice *renderDevice) override;
++
++    QList<BackendOutput *> outputs() const override;
++    QList<CompositingType> supportedCompositors() const override;
++
++    SmechdapterHybris *hybris() const;
++
++private:
++    std::unique_ptr<SmechdapterHybris> m_hybris;
++    SmechdapterOutput *m_output = nullptr;
++};
++
++} // namespace KWin
+diff --git a/src/backends/smechdapter/smechdapter_buffer.cpp b/src/backends/smechdapter/smechdapter_buffer.cpp
+new file mode 100755
+index 0000000..049301a
+--- /dev/null
++++ b/src/backends/smechdapter/smechdapter_buffer.cpp
+@@ -0,0 +1,123 @@
++/*
++    SPDX-FileCopyrightText: 2026 Smech <smech@smech.xyz>
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#include "smechdapter_buffer.h"
++#include "smechdapter_logging.h"
++#include "smechdapter_wlegl.h"
++
++#include <QHash>
++
++#include <drm_fourcc.h>
++#include <wayland-server-core.h>
++#include <wayland-server-protocol.h>
++
++namespace KWin
++{
++
++namespace
++{
++
++::EGLDisplay s_eglDisplay = EGL_NO_DISPLAY;
++QHash<wl_resource *, SmechdapterWaylandBuffer *> s_buffers;
++
++struct DestroyListener
++{
++    wl_listener listener;
++    SmechdapterWaylandBuffer *buffer;
++};
++
++}
++
++void SmechdapterWaylandBuffer::setEglDisplay(::EGLDisplay display)
++{
++    s_eglDisplay = display;
++}
++
++GraphicsBuffer *SmechdapterWaylandBuffer::resolve(wl_resource *resource)
++{
++    if (s_eglDisplay == EGL_NO_DISPLAY || !WaylandEglFunctions::get().complete()) {
++        return nullptr;
++    }
++    if (SmechdapterWaylandBuffer *known = s_buffers.value(resource)) {
++        return known;
++    }
++
++    // Ask libhybris whether this wl_buffer is one of its own.
++    EGLint width = 0, height = 0, textureFormat = 0;
++    if (!WaylandEglFunctions::get().queryWaylandBuffer(s_eglDisplay, resource, EGL_WIDTH, &width)
++        || !WaylandEglFunctions::get().queryWaylandBuffer(s_eglDisplay, resource, EGL_HEIGHT, &height)) {
++        return nullptr;
++    }
++    WaylandEglFunctions::get().queryWaylandBuffer(s_eglDisplay, resource, EGL_TEXTURE_FORMAT, &textureFormat);
++
++    auto *buffer = new SmechdapterWaylandBuffer(resource, QSize(width, height), textureFormat == EGL_TEXTURE_RGBA);
++    s_buffers.insert(resource, buffer);
++
++    auto *destroy = new DestroyListener;
++    destroy->listener.notify = &SmechdapterWaylandBuffer::handleResourceDestroyed;
++    destroy->buffer = buffer;
++    wl_resource_add_destroy_listener(resource, &destroy->listener);
++    return buffer;
++}
++
++void SmechdapterWaylandBuffer::handleResourceDestroyed(wl_listener *listener, void *data)
++{
++    auto *destroy = reinterpret_cast<DestroyListener *>(listener);
++    SmechdapterWaylandBuffer *buffer = destroy->buffer;
++    wl_list_remove(&listener->link);
++    delete destroy;
++
++    s_buffers.remove(buffer->m_resource);
++    buffer->m_resource = nullptr;
++    buffer->drop();
++}
++
++SmechdapterWaylandBuffer::SmechdapterWaylandBuffer(wl_resource *resource, const QSize &size, bool alpha)
++    : m_resource(resource)
++    , m_size(size)
++    , m_alpha(alpha)
++{
++    // Tell the client it may reuse the buffer once KWin no longer samples from it.
++    connect(this, &GraphicsBuffer::released, this, [this]() {
++        if (m_resource) {
++            wl_buffer_send_release(m_resource);
++        }
++    });
++}
++
++SmechdapterWaylandBuffer::~SmechdapterWaylandBuffer() = default;
++
++QSize SmechdapterWaylandBuffer::size() const
++{
++    return m_size;
++}
++
++bool SmechdapterWaylandBuffer::hasAlphaChannel() const
++{
++    return m_alpha;
++}
++
++uint32_t SmechdapterWaylandBuffer::format() const
++{
++    return m_alpha ? DRM_FORMAT_ARGB8888 : DRM_FORMAT_XRGB8888;
++}
++
++uint64_t SmechdapterWaylandBuffer::modifier() const
++{
++    return DRM_FORMAT_MOD_INVALID;
++}
++
++uint32_t SmechdapterWaylandBuffer::pitch() const
++{
++    return 0;
++}
++
++wl_resource *SmechdapterWaylandBuffer::waylandEglResource() const
++{
++    return m_resource;
++}
++
++} // namespace KWin
++
++#include "moc_smechdapter_buffer.cpp"
+diff --git a/src/backends/smechdapter/smechdapter_buffer.h b/src/backends/smechdapter/smechdapter_buffer.h
+new file mode 100755
+index 0000000..a950cd7
+--- /dev/null
++++ b/src/backends/smechdapter/smechdapter_buffer.h
+@@ -0,0 +1,51 @@
++/*
++    SPDX-FileCopyrightText: 2026 Smech <smech@smech.xyz>
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#pragma once
++
++#include "core/graphicsbuffer.h"
++
++#include <epoxy/egl.h>
++
++#include <QSize>
++
++struct wl_listener;
++
++namespace KWin
++{
++
++/**
++ * A client buffer that libhybris' EGL created through its android_wlegl Wayland protocol (bound with
++ * eglBindWaylandDisplayWL). The pixels live in an Android graphics buffer; KWin never maps them, it
++ * imports them as an EGLImage (EGL_WAYLAND_BUFFER_WL) and samples them on the GPU.
++ */
++class SmechdapterWaylandBuffer : public GraphicsBuffer
++{
++    Q_OBJECT
++
++public:
++    /** Display::BufferResolver. Returns nullptr when the resource is not one of ours. */
++    static GraphicsBuffer *resolve(wl_resource *resource);
++    /** The EGL display that eglBindWaylandDisplayWL() was called on. */
++    static void setEglDisplay(::EGLDisplay display);
++
++    ~SmechdapterWaylandBuffer() override;
++
++    QSize size() const override;
++    bool hasAlphaChannel() const override;
++    uint32_t format() const override;
++    uint64_t modifier() const override;
++    uint32_t pitch() const override;
++    wl_resource *waylandEglResource() const override;
++
++private:
++    SmechdapterWaylandBuffer(wl_resource *resource, const QSize &size, bool alpha);
++    static void handleResourceDestroyed(wl_listener *listener, void *data);
++
++    wl_resource *m_resource;
++    QSize m_size;
++    bool m_alpha;
++};
++
++} // namespace KWin
+diff --git a/src/backends/smechdapter/smechdapter_egl_backend.cpp b/src/backends/smechdapter/smechdapter_egl_backend.cpp
+new file mode 100755
+index 0000000..748f086
+--- /dev/null
++++ b/src/backends/smechdapter/smechdapter_egl_backend.cpp
+@@ -0,0 +1,305 @@
++/*
++    SPDX-FileCopyrightText: 2026 Smech <smech@smech.xyz>
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#include "smechdapter_egl_backend.h"
++
++#include "core/renderdevice.h"
++#include "core/rendertarget.h"
++#include "opengl/eglcontext.h"
++#include "opengl/egldisplay.h"
++#include "opengl/glframebuffer.h"
++#include "opengl/gltexture.h"
++#include "smechdapter_backend.h"
++#include "smechdapter_buffer.h"
++#include "smechdapter_hybris.h"
++#include "wayland/display.h"
++#include "wayland_server.h"
++#include "smechdapter_logging.h"
++#include "smechdapter_output.h"
++#include "smechdapter_wlegl.h"
++
++#include <epoxy/gl.h>
++
++namespace KWin
++{
++
++SmechdapterEglLayer::SmechdapterEglLayer(BackendOutput *output, SmechdapterEglBackend *backend)
++    : OutputLayer(output, OutputLayerType::Primary)
++    , m_backend(backend)
++{
++}
++
++SmechdapterEglLayer::~SmechdapterEglLayer()
++{
++    (void)m_backend->openglContext()->makeCurrent();
++}
++
++std::optional<OutputLayerBeginFrameInfo> SmechdapterEglLayer::beginFrame(OutputFrame *frame)
++{
++    if (!m_backend->openglContext()->makeCurrent()) {
++        return std::nullopt;
++    }
++
++    const QSize size = m_output->modeSize();
++    if (!m_texture || m_texture->size() != size) {
++        m_framebuffer.reset();
++        m_texture = GLTexture::allocate(GL_RGBA8, size);
++        if (!m_texture) {
++            return std::nullopt;
++        }
++        m_framebuffer = std::make_unique<GLFramebuffer>(m_texture.get());
++        if (!m_framebuffer->valid()) {
++            m_framebuffer.reset();
++            m_texture.reset();
++            return std::nullopt;
++        }
++    }
++
++    return OutputLayerBeginFrameInfo{
++        .renderTarget = RenderTarget(m_framebuffer.get()),
++        .repaint = Region::infinite(),
++    };
++}
++
++bool SmechdapterEglLayer::endFrame(const Region &renderedDeviceRegion, const Region &damagedDeviceRegion, OutputFrame *frame)
++{
++    glFlush();
++    return m_backend->presentTexture(m_texture.get());
++}
++
++FormatModifierMap SmechdapterEglLayer::supportedDrmFormats() const
++{
++    // Nothing is shared with clients through this layer, only the compositor itself draws to it.
++    return {};
++}
++
++void SmechdapterEglLayer::releaseBuffers()
++{
++    m_framebuffer.reset();
++    m_texture.reset();
++}
++
++SmechdapterEglBackend::SmechdapterEglBackend(SmechdapterBackend *backend, RenderDevice *renderDevice)
++    : EglBackend(renderDevice)
++    , m_backend(backend)
++{
++}
++
++SmechdapterEglBackend::~SmechdapterEglBackend()
++{
++    for (BackendOutput *output : m_backend->outputs()) {
++        static_cast<SmechdapterOutput *>(output)->setOutputLayer(nullptr);
++    }
++    if (m_waylandBound) {
++        Display::setBufferResolver(nullptr);
++        SmechdapterWaylandBuffer::setEglDisplay(EGL_NO_DISPLAY);
++        WaylandEglFunctions::get().unbindWaylandDisplay(eglDisplayObject()->handle(), static_cast<wl_display *>(*waylandServer()->display()));
++    }
++    if (m_surface != EGL_NO_SURFACE) {
++        eglDestroySurface(eglDisplayObject()->handle(), m_surface);
++    }
++    cleanup();
++}
++
++SmechdapterBackend *SmechdapterEglBackend::backend() const
++{
++    return m_backend;
++}
++
++bool SmechdapterEglBackend::init()
++{
++    // initClientExtensions() is not called: it insists on EGL_KHR_platform_gbm, which Android EGL doesn't have.
++    if (!createContext()) {
++        qCWarning(KWIN_SMECHDAPTER, "Could not create the rendering context");
++        return false;
++    }
++
++    ::EGLDisplay display = eglDisplayObject()->handle();
++    const EGLint configAttribs[] = {
++        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
++        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
++        EGL_RED_SIZE, 8,
++        EGL_GREEN_SIZE, 8,
++        EGL_BLUE_SIZE, 8,
++        EGL_ALPHA_SIZE, 8,
++        EGL_NONE,
++    };
++    EGLConfig config = nullptr;
++    EGLint numConfigs = 0;
++    if (!eglChooseConfig(display, configAttribs, &config, 1, &numConfigs) || numConfigs < 1) {
++        qCWarning(KWIN_SMECHDAPTER, "No EGL window config (RGBA8888, ES2)");
++        return false;
++    }
++    m_surface = eglCreateWindowSurface(display, config, reinterpret_cast<EGLNativeWindowType>(m_backend->hybris()->nativeWindow()), nullptr);
++    if (m_surface == EGL_NO_SURFACE) {
++        qCWarning(KWIN_SMECHDAPTER, "eglCreateWindowSurface failed: 0x%x", eglGetError());
++        return false;
++    }
++
++    // The blit program has to be created with the context current.
++    if (!openglContext()->makeCurrent() || !createBlitProgram()) {
++        return false;
++    }
++
++    // GPU clients: let libhybris' android_wlegl protocol create their buffers, and teach KWin to
++    // import them. Without this only wl_shm clients work.
++    if (eglDisplayObject()->hasExtension(QByteArrayLiteral("EGL_WL_bind_wayland_display")) && WaylandEglFunctions::get().complete()) {
++        wl_display *waylandDisplay = static_cast<wl_display *>(*waylandServer()->display());
++        if (WaylandEglFunctions::get().bindWaylandDisplay(display, waylandDisplay)) {
++            m_waylandBound = true;
++            SmechdapterWaylandBuffer::setEglDisplay(display);
++            Display::setBufferResolver(&SmechdapterWaylandBuffer::resolve);
++            qCInfo(KWIN_SMECHDAPTER) << "libhybris wayland-egl bound: GPU clients enabled";
++        } else {
++            qCWarning(KWIN_SMECHDAPTER, "eglBindWaylandDisplayWL failed (0x%x), only wl_shm clients will work", eglGetError());
++        }
++    } else {
++        qCWarning(KWIN_SMECHDAPTER, "EGL_WL_bind_wayland_display missing, only wl_shm clients will work");
++    }
++
++    for (BackendOutput *output : m_backend->outputs()) {
++        addOutput(output);
++    }
++    return true;
++}
++
++bool SmechdapterEglBackend::createBlitProgram()
++{
++    const char *vertexSource =
++        "attribute vec2 position;\n"
++        "varying vec2 uv;\n"
++        "void main() {\n"
++        "    uv = position * 0.5 + 0.5;\n"
++        "    gl_Position = vec4(position, 0.0, 1.0);\n"
++        "}\n";
++    const char *fragmentSource =
++        "precision mediump float;\n"
++        "varying vec2 uv;\n"
++        "uniform sampler2D tex;\n"
++        "void main() {\n"
++        "    gl_FragColor = texture2D(tex, uv);\n"
++        "}\n";
++
++    auto compile = [](GLenum type, const char *source) -> GLuint {
++        GLuint shader = glCreateShader(type);
++        glShaderSource(shader, 1, &source, nullptr);
++        glCompileShader(shader);
++        GLint ok = GL_FALSE;
++        glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
++        if (!ok) {
++            char log[512];
++            glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
++            qCWarning(KWIN_SMECHDAPTER, "Blit shader failed: %s", log);
++            glDeleteShader(shader);
++            return 0;
++        }
++        return shader;
++    };
++
++    GLuint vs = compile(GL_VERTEX_SHADER, vertexSource);
++    GLuint fs = compile(GL_FRAGMENT_SHADER, fragmentSource);
++    if (!vs || !fs) {
++        return false;
++    }
++    GLuint program = glCreateProgram();
++    glAttachShader(program, vs);
++    glAttachShader(program, fs);
++    glLinkProgram(program);
++    glDeleteShader(vs);
++    glDeleteShader(fs);
++    GLint linked = GL_FALSE;
++    glGetProgramiv(program, GL_LINK_STATUS, &linked);
++    if (!linked) {
++        qCWarning(KWIN_SMECHDAPTER, "Blit program failed to link");
++        glDeleteProgram(program);
++        return false;
++    }
++    m_program = program;
++    m_positionLocation = glGetAttribLocation(program, "position");
++    m_textureLocation = glGetUniformLocation(program, "tex");
++
++    static const GLfloat quad[] = {-1.f, -1.f, 1.f, -1.f, -1.f, 1.f, 1.f, 1.f};
++    glGenBuffers(1, &m_vbo);
++    glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
++    glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
++    glBindBuffer(GL_ARRAY_BUFFER, 0);
++    return true;
++}
++
++bool SmechdapterEglBackend::presentTexture(GLTexture *texture)
++{
++    if (!texture || !m_program) {
++        return false;
++    }
++    ::EGLDisplay display = eglDisplayObject()->handle();
++    ::EGLContext context = openglContext()->handle();
++
++    // The context normally runs surfaceless. Attach the window surface just for this blit.
++    if (!eglMakeCurrent(display, m_surface, m_surface, context)) {
++        qCWarning(KWIN_SMECHDAPTER, "eglMakeCurrent(window) failed: 0x%x", eglGetError());
++        return false;
++    }
++
++    // Keep KWin's view of the GL state intact.
++    GLint prevFramebuffer = 0, prevProgram = 0, prevTexture = 0, prevBuffer = 0, prevActive = 0;
++    GLint prevViewport[4];
++    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFramebuffer);
++    glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
++    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActive);
++    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTexture);
++    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevBuffer);
++    glGetIntegerv(GL_VIEWPORT, prevViewport);
++    const GLboolean blendWasOn = glIsEnabled(GL_BLEND);
++    const GLboolean scissorWasOn = glIsEnabled(GL_SCISSOR_TEST);
++
++    glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    glViewport(0, 0, texture->size().width(), texture->size().height());
++    glDisable(GL_BLEND);
++    glDisable(GL_SCISSOR_TEST);
++    glUseProgram(m_program);
++    glActiveTexture(GL_TEXTURE0);
++    glBindTexture(GL_TEXTURE_2D, texture->texture());
++    glUniform1i(m_textureLocation, 0);
++    glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
++    glEnableVertexAttribArray(m_positionLocation);
++    glVertexAttribPointer(m_positionLocation, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
++    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++    glDisableVertexAttribArray(m_positionLocation);
++
++    const bool swapped = eglSwapBuffers(display, m_surface);
++    if (!swapped) {
++        qCWarning(KWIN_SMECHDAPTER, "eglSwapBuffers failed: 0x%x", eglGetError());
++    }
++
++    glBindBuffer(GL_ARRAY_BUFFER, prevBuffer);
++    glBindTexture(GL_TEXTURE_2D, prevTexture);
++    glActiveTexture(prevActive);
++    glUseProgram(prevProgram);
++    glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
++    if (blendWasOn) {
++        glEnable(GL_BLEND);
++    }
++    if (scissorWasOn) {
++        glEnable(GL_SCISSOR_TEST);
++    }
++    glBindFramebuffer(GL_FRAMEBUFFER, prevFramebuffer);
++
++    // Back to surfaceless so the rest of KWin behaves as it expects.
++    eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context);
++    return swapped;
++}
++
++void SmechdapterEglBackend::addOutput(BackendOutput *output)
++{
++    static_cast<SmechdapterOutput *>(output)->setOutputLayer(std::make_unique<SmechdapterEglLayer>(output, this));
++}
++
++QList<OutputLayer *> SmechdapterEglBackend::compatibleOutputLayers(BackendOutput *output)
++{
++    return {static_cast<SmechdapterOutput *>(output)->outputLayer()};
++}
++
++} // namespace KWin
++
++#include "moc_smechdapter_egl_backend.cpp"
+diff --git a/src/backends/smechdapter/smechdapter_egl_backend.h b/src/backends/smechdapter/smechdapter_egl_backend.h
+new file mode 100755
+index 0000000..9e96621
+--- /dev/null
++++ b/src/backends/smechdapter/smechdapter_egl_backend.h
+@@ -0,0 +1,71 @@
++/*
++    SPDX-FileCopyrightText: 2026 Smech <smech@smech.xyz>
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#pragma once
++
++#include "core/outputlayer.h"
++#include "opengl/eglbackend.h"
++
++#include <epoxy/egl.h>
++
++#include <memory>
++
++namespace KWin
++{
++
++class GLFramebuffer;
++class GLTexture;
++class SmechdapterBackend;
++class SmechdapterEglBackend;
++
++/**
++ * KWin renders each frame into an offscreen texture; endFrame() copies it to the
++ * libhybris window surface and calls eglSwapBuffers(). No GBM, no dma-buf.
++ */
++class SmechdapterEglLayer : public OutputLayer
++{
++public:
++    SmechdapterEglLayer(BackendOutput *output, SmechdapterEglBackend *backend);
++    ~SmechdapterEglLayer() override;
++
++    std::optional<OutputLayerBeginFrameInfo> beginFrame(OutputFrame *frame) override;
++    bool endFrame(const Region &renderedDeviceRegion, const Region &damagedDeviceRegion, OutputFrame *frame) override;
++    FormatModifierMap supportedDrmFormats() const override;
++    void releaseBuffers() override;
++
++private:
++    SmechdapterEglBackend *const m_backend;
++    std::unique_ptr<GLTexture> m_texture;
++    std::unique_ptr<GLFramebuffer> m_framebuffer;
++};
++
++class SmechdapterEglBackend : public EglBackend
++{
++    Q_OBJECT
++
++public:
++    SmechdapterEglBackend(SmechdapterBackend *backend, RenderDevice *renderDevice);
++    ~SmechdapterEglBackend() override;
++
++    bool init() override;
++    QList<OutputLayer *> compatibleOutputLayers(BackendOutput *output) override;
++
++    SmechdapterBackend *backend() const;
++    /** Draws the texture over the whole window surface and swaps. Returns false on GL/EGL errors. */
++    bool presentTexture(GLTexture *texture);
++
++private:
++    void addOutput(BackendOutput *output);
++    bool createBlitProgram();
++
++    SmechdapterBackend *m_backend;
++    ::EGLSurface m_surface = EGL_NO_SURFACE;
++    bool m_waylandBound = false;
++    unsigned m_program = 0;
++    unsigned m_vbo = 0;
++    int m_positionLocation = -1;
++    int m_textureLocation = -1;
++};
++
++} // namespace KWin
+diff --git a/src/backends/smechdapter/smechdapter_hybris.cpp b/src/backends/smechdapter/smechdapter_hybris.cpp
+new file mode 100755
+index 0000000..b49c60b
+--- /dev/null
++++ b/src/backends/smechdapter/smechdapter_hybris.cpp
+@@ -0,0 +1,256 @@
++/*
++    SPDX-FileCopyrightText: 2026 Smech <smech@smech.xyz>
++    SPDX-License-Identifier: GPL-2.0-or-later
++
++    The HWC2 bring-up follows libhybris' own hybris/tests/test_common.cpp
++    (create_hwcomposer2_window() and HWComposer2::present()), Apache-2.0,
++    SPDX-FileCopyrightText: libhybris contributors.
++*/
++#include "smechdapter_hybris.h"
++#include "smechdapter_logging.h"
++
++#include <hwcomposer_window.h>
++#include <hybris/hwc2/hwc2_compatibility_layer.h>
++
++#include <unistd.h>
++
++#include <mutex>
++
++namespace KWin
++{
++
++namespace
++{
++
++hwc2_compat_device_t *s_device = nullptr;
++
++std::mutex s_vsyncMutex;
++std::function<void(std::chrono::nanoseconds)> s_vsyncCallback;
++
++void onVsyncReceived(HWC2EventListener *, int32_t, hwc2_display_t, int64_t timestamp)
++{
++    std::lock_guard<std::mutex> lock(s_vsyncMutex);
++    if (s_vsyncCallback) {
++        s_vsyncCallback(std::chrono::nanoseconds(timestamp));
++    }
++}
++
++void onHotplugReceived(HWC2EventListener *, int32_t, hwc2_display_t display, bool connected, bool)
++{
++    hwc2_compat_device_on_hotplug(s_device, display, connected);
++}
++
++void onRefreshReceived(HWC2EventListener *, int32_t, hwc2_display_t)
++{
++}
++
++HWC2EventListener s_listener = {
++    &onVsyncReceived,
++    &onHotplugReceived,
++    &onRefreshReceived,
++};
++
++/**
++ * Native window whose finished buffers go to HWC2 as the client target, one layer, no overlays.
++ * Same logic as HWComposer2 in libhybris' tests.
++ */
++class SmechWindow : public HWComposerNativeWindow
++{
++public:
++    SmechWindow(unsigned int width, unsigned int height, unsigned int format,
++                hwc2_compat_display_t *display, hwc2_compat_layer_t *layer)
++        : HWComposerNativeWindow(width, height, format)
++        , m_display(display)
++        , m_layer(layer)
++    {
++    }
++
++    ~SmechWindow() override
++    {
++        if (m_lastBuffer) {
++            m_lastBuffer->common.decRef(&m_lastBuffer->common);
++        }
++    }
++
++protected:
++    void present(HWComposerNativeWindowBuffer *buffer) override
++    {
++        uint32_t numTypes = 0;
++        uint32_t numRequests = 0;
++        hwc2_error_t error = hwc2_compat_display_validate(m_display, &numTypes, &numRequests);
++        if (error != HWC2_ERROR_NONE && error != HWC2_ERROR_HAS_CHANGES) {
++            qCWarning(KWIN_SMECHDAPTER, "HWC2 validate failed: %d", int(error));
++            return;
++        }
++        if (numTypes || numRequests) {
++            qCWarning(KWIN_SMECHDAPTER, "HWC2 validate wants changes (%u types, %u requests)", numTypes, numRequests);
++            return;
++        }
++        error = hwc2_compat_display_accept_changes(m_display);
++        if (error != HWC2_ERROR_NONE) {
++            qCWarning(KWIN_SMECHDAPTER, "HWC2 acceptChanges failed: %d", int(error));
++            return;
++        }
++
++        hwc2_compat_display_set_client_target(m_display, /* slot */ 0, buffer, getFenceBufferFd(buffer), HAL_DATASPACE_UNKNOWN);
++
++        int presentFence = -1;
++        hwc2_compat_display_present(m_display, &presentFence);
++
++        hwc2_compat_out_fences_t *fences = nullptr;
++        error = hwc2_compat_display_get_release_fences(m_display, &fences);
++        if (error != HWC2_ERROR_NONE) {
++            qCWarning(KWIN_SMECHDAPTER, "HWC2 getReleaseFences failed: %d", int(error));
++            return;
++        }
++        setFenceBufferFd(buffer, hwc2_compat_out_fences_get_fence(fences, m_layer));
++        hwc2_compat_out_fences_destroy(fences);
++
++        // The present fence of frame n also means the buffer of frame n-1 is free.
++        if (m_lastBuffer) {
++            const int oldFence = getFenceBufferFd(m_lastBuffer);
++            if (oldFence != -1) {
++                close(oldFence);
++            }
++            setFenceBufferFd(m_lastBuffer, presentFence);
++            m_lastBuffer->common.decRef(&m_lastBuffer->common);
++        } else if (presentFence != -1) {
++            close(presentFence);
++        }
++
++        m_lastBuffer = buffer;
++        m_lastBuffer->common.incRef(&m_lastBuffer->common);
++    }
++
++private:
++    hwc2_compat_display_t *m_display;
++    hwc2_compat_layer_t *m_layer;
++    HWComposerNativeWindowBuffer *m_lastBuffer = nullptr;
++};
++
++} // namespace
++
++struct SmechdapterHybris::Private
++{
++    hwc2_compat_display_t *display = nullptr;
++    hwc2_compat_layer_t *layer = nullptr;
++    std::unique_ptr<SmechWindow> window;
++    QSize pixelSize;
++    QSize physicalSizeMM;
++    int refreshMilliHz = 60000;
++};
++
++SmechdapterHybris::SmechdapterHybris()
++    : d(std::make_unique<Private>())
++{
++}
++
++SmechdapterHybris::~SmechdapterHybris()
++{
++    {
++        std::lock_guard<std::mutex> lock(s_vsyncMutex);
++        s_vsyncCallback = nullptr;
++    }
++    if (d->display) {
++        hwc2_compat_display_set_vsync_enabled(d->display, HWC2_VSYNC_DISABLE);
++    }
++    d->window.reset();
++}
++
++std::unique_ptr<SmechdapterHybris> SmechdapterHybris::create()
++{
++    std::unique_ptr<SmechdapterHybris> h(new SmechdapterHybris);
++
++    s_device = hwc2_compat_device_new(false);
++    if (!s_device) {
++        qCWarning(KWIN_SMECHDAPTER, "hwc2_compat_device_new() failed");
++        return nullptr;
++    }
++    hwc2_compat_device_register_callback(s_device, &s_listener, /* composerSequenceId */ 0);
++
++    for (int i = 0; i < 5 * 1000 && !h->d->display; ++i) {
++        h->d->display = hwc2_compat_device_get_display_by_id(s_device, 0);
++        if (!h->d->display) {
++            usleep(1000);
++        }
++    }
++    if (!h->d->display) {
++        qCWarning(KWIN_SMECHDAPTER, "No primary HWC2 display after 5 s");
++        return nullptr;
++    }
++
++    hwc2_compat_display_set_power_mode(h->d->display, HWC2_POWER_MODE_ON);
++
++    HWC2DisplayConfig *config = hwc2_compat_display_get_active_config(h->d->display);
++    if (!config) {
++        qCWarning(KWIN_SMECHDAPTER, "No active HWC2 display config");
++        return nullptr;
++    }
++
++    h->d->pixelSize = QSize(config->width, config->height);
++    if (config->vsyncPeriod > 0) {
++        h->d->refreshMilliHz = int(1e12 / double(config->vsyncPeriod));
++    }
++    // dpiX/dpiY are reported as dots per 1000 inches by some HALs and as dots per inch by others.
++    double dpiX = config->dpiX;
++    double dpiY = config->dpiY;
++    if (dpiX > 1000) {
++        dpiX /= 1000;
++    }
++    if (dpiY > 1000) {
++        dpiY /= 1000;
++    }
++    if (dpiX > 0 && dpiY > 0) {
++        h->d->physicalSizeMM = QSize(int(config->width / dpiX * 25.4), int(config->height / dpiY * 25.4));
++    }
++
++    h->d->layer = hwc2_compat_display_create_layer(h->d->display);
++    hwc2_compat_layer_set_composition_type(h->d->layer, HWC2_COMPOSITION_CLIENT);
++    hwc2_compat_layer_set_blend_mode(h->d->layer, HWC2_BLEND_MODE_NONE);
++    hwc2_compat_layer_set_source_crop(h->d->layer, 0.0f, 0.0f, config->width, config->height);
++    hwc2_compat_layer_set_display_frame(h->d->layer, 0, 0, config->width, config->height);
++    hwc2_compat_layer_set_visible_region(h->d->layer, 0, 0, config->width, config->height);
++
++    h->d->window = std::make_unique<SmechWindow>(config->width, config->height, HAL_PIXEL_FORMAT_RGBA_8888, h->d->display, h->d->layer);
++
++    qCInfo(KWIN_SMECHDAPTER) << "HWC2 display" << h->d->pixelSize << "at" << h->d->refreshMilliHz / 1000.0 << "Hz, physical" << h->d->physicalSizeMM << "mm";
++    return h;
++}
++
++QSize SmechdapterHybris::pixelSize() const
++{
++    return d->pixelSize;
++}
++
++QSize SmechdapterHybris::physicalSizeInMM() const
++{
++    return d->physicalSizeMM;
++}
++
++int SmechdapterHybris::refreshRateMilliHz() const
++{
++    return d->refreshMilliHz;
++}
++
++void *SmechdapterHybris::nativeWindow() const
++{
++    return static_cast<ANativeWindow *>(d->window.get());
++}
++
++void SmechdapterHybris::setPower(bool on)
++{
++    hwc2_compat_display_set_power_mode(d->display, on ? HWC2_POWER_MODE_ON : HWC2_POWER_MODE_OFF);
++}
++
++void SmechdapterHybris::setVsyncCallback(std::function<void(std::chrono::nanoseconds)> callback)
++{
++    std::lock_guard<std::mutex> lock(s_vsyncMutex);
++    s_vsyncCallback = std::move(callback);
++}
++
++void SmechdapterHybris::setVsyncEnabled(bool enabled)
++{
++    hwc2_compat_display_set_vsync_enabled(d->display, enabled ? HWC2_VSYNC_ENABLE : HWC2_VSYNC_DISABLE);
++}
++
++} // namespace KWin
+diff --git a/src/backends/smechdapter/smechdapter_hybris.h b/src/backends/smechdapter/smechdapter_hybris.h
+new file mode 100755
+index 0000000..478d784
+--- /dev/null
++++ b/src/backends/smechdapter/smechdapter_hybris.h
+@@ -0,0 +1,47 @@
++/*
++    SPDX-FileCopyrightText: 2026 Smech <smech@smech.xyz>
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#pragma once
++
++#include <QSize>
++
++#include <chrono>
++#include <functional>
++#include <memory>
++
++namespace KWin
++{
++
++/**
++ * Thin wrapper around the libhybris hwcomposer (HWC2) display and its native window.
++ * All libhybris/Android headers stay inside smechdapter_hybris.cpp so the rest of KWin
++ * never sees them.
++ */
++class SmechdapterHybris
++{
++public:
++    /** Brings up HWC2 and waits up to 5 s for the primary display. Returns nullptr on failure. */
++    static std::unique_ptr<SmechdapterHybris> create();
++    ~SmechdapterHybris();
++
++    QSize pixelSize() const;
++    QSize physicalSizeInMM() const;
++    int refreshRateMilliHz() const;
++
++    /** The ANativeWindow* to hand to eglCreateWindowSurface() (as EGLNativeWindowType). */
++    void *nativeWindow() const;
++
++    void setPower(bool on);
++
++    /** Called from a libhybris binder thread, not from the Qt main thread. */
++    void setVsyncCallback(std::function<void(std::chrono::nanoseconds)> callback);
++    void setVsyncEnabled(bool enabled);
++
++private:
++    SmechdapterHybris();
++    struct Private;
++    std::unique_ptr<Private> d;
++};
++
++} // namespace KWin
+diff --git a/src/backends/smechdapter/smechdapter_logging.cpp b/src/backends/smechdapter/smechdapter_logging.cpp
+new file mode 100755
+index 0000000..def02da
+--- /dev/null
++++ b/src/backends/smechdapter/smechdapter_logging.cpp
+@@ -0,0 +1,6 @@
++/*
++    SPDX-FileCopyrightText: 2026 Smech <smech@smech.xyz>
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#include "smechdapter_logging.h"
++Q_LOGGING_CATEGORY(KWIN_SMECHDAPTER, "kwin_smechdapter", QtWarningMsg)
+diff --git a/src/backends/smechdapter/smechdapter_logging.h b/src/backends/smechdapter/smechdapter_logging.h
+new file mode 100755
+index 0000000..33d4fa1
+--- /dev/null
++++ b/src/backends/smechdapter/smechdapter_logging.h
+@@ -0,0 +1,7 @@
++/*
++    SPDX-FileCopyrightText: 2026 Smech <smech@smech.xyz>
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#pragma once
++#include <QLoggingCategory>
++Q_DECLARE_LOGGING_CATEGORY(KWIN_SMECHDAPTER)
+diff --git a/src/backends/smechdapter/smechdapter_output.cpp b/src/backends/smechdapter/smechdapter_output.cpp
+new file mode 100755
+index 0000000..87c7ba9
+--- /dev/null
++++ b/src/backends/smechdapter/smechdapter_output.cpp
+@@ -0,0 +1,140 @@
++/*
++    SPDX-FileCopyrightText: 2026 Smech <smech@smech.xyz>
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#include "smechdapter_output.h"
++#include "smechdapter_backend.h"
++#include "smechdapter_hybris.h"
++
++#include "core/outputconfiguration.h"
++#include "core/outputlayer.h"
++#include "core/renderbackend.h"
++#include "core/renderloop.h"
++
++#include <QMetaObject>
++
++#include <cmath>
++
++namespace KWin
++{
++
++SmechdapterOutput::SmechdapterOutput(SmechdapterBackend *backend)
++    : BackendOutput()
++    , m_backend(backend)
++{
++    // If HWC2 never delivers the vsync event (display off, driver hiccup), finish the frame anyway
++    // so the render loop does not stall.
++    m_fallbackTimer.setSingleShot(true);
++    connect(&m_fallbackTimer, &QTimer::timeout, this, [this]() {
++        vblank(std::chrono::steady_clock::now().time_since_epoch());
++    });
++}
++
++SmechdapterOutput::~SmechdapterOutput()
++{
++    if (auto hybris = m_backend->hybris()) {
++        hybris->setVsyncCallback(nullptr);
++    }
++}
++
++void SmechdapterOutput::startVsync()
++{
++    // The callback runs on a libhybris binder thread, so hop to the main thread.
++    m_backend->hybris()->setVsyncCallback([this](std::chrono::nanoseconds timestamp) {
++        QMetaObject::invokeMethod(this, [this, timestamp]() {
++            vblank(timestamp);
++        }, Qt::QueuedConnection);
++    });
++}
++
++void SmechdapterOutput::init(const QSize &pixelSize, const QSize &physicalSizeInMM, int refreshMilliHz)
++{
++    // Scale from the physical density, rounded to quarter steps. Falls back to 1 if the HAL gave no size.
++    qreal scale = 1.0;
++    if (physicalSizeInMM.width() > 0) {
++        const double dpi = pixelSize.width() / (physicalSizeInMM.width() / 25.4);
++        scale = std::clamp(std::round(dpi / 96.0 * 4.0) / 4.0, 1.0, 3.0);
++    }
++
++    setInformation(Information{
++        .name = QStringLiteral("HWC-1"),
++        .physicalSize = physicalSizeInMM,
++        .capabilities = Capability::Disable,
++        .internal = true,
++    });
++
++    auto mode = std::make_shared<OutputMode>(OutputModeline(pixelSize, refreshMilliHz, OutputModeline::Flag::Preferred));
++    m_renderLoop->setRefreshRate(refreshMilliHz);
++    m_fallbackTimer.setInterval(std::max(50, 3 * 1000000 / std::max(1, refreshMilliHz)));
++    setState(State{
++        .scale = scale,
++        .modes = {mode},
++        .currentMode = mode,
++        .scaleSetting = scale,
++    });
++}
++
++std::expected<void, OutputError> SmechdapterOutput::testPresentation(const std::shared_ptr<OutputFrame> &frame)
++{
++    return {};
++}
++
++std::expected<void, OutputError> SmechdapterOutput::present(const QList<OutputLayer *> &layersToUpdate, const std::shared_ptr<OutputFrame> &frame)
++{
++    m_frame = frame;
++    if (m_frame) {
++        // Vsync events cost power, so only listen while a frame is waiting to be reported as presented.
++        m_backend->hybris()->setVsyncEnabled(true);
++        m_fallbackTimer.start();
++    }
++    return {};
++}
++
++void SmechdapterOutput::applyChanges(const OutputConfiguration &config)
++{
++    auto props = config.constChangeSet(this);
++    if (!props) {
++        return;
++    }
++    Q_EMIT aboutToChange(props.get());
++
++    State next = m_state;
++    next.enabled = props->enabled.value_or(m_state.enabled);
++    next.transform = props->transform.value_or(m_state.transform);
++    next.position = props->pos.value_or(m_state.position);
++    next.scale = props->scale.value_or(m_state.scale);
++    next.scaleSetting = props->scaleSetting.value_or(m_state.scaleSetting);
++    next.uuid = props->uuid.value_or(m_state.uuid);
++    next.priority = props->priority.value_or(m_state.priority);
++    next.dpmsMode = props->dpmsMode.value_or(next.dpmsMode);
++    setState(next);
++
++    if (auto hybris = m_backend->hybris()) {
++        hybris->setPower(next.enabled && next.dpmsMode == DpmsMode::On);
++    }
++    Q_EMIT changed();
++}
++
++void SmechdapterOutput::vblank(std::chrono::nanoseconds timestamp)
++{
++    if (m_frame) {
++        m_fallbackTimer.stop();
++        m_backend->hybris()->setVsyncEnabled(false);
++        m_frame->presented(timestamp, PresentationMode::VSync);
++        m_frame.reset();
++    }
++}
++
++void SmechdapterOutput::setOutputLayer(std::unique_ptr<OutputLayer> &&layer)
++{
++    m_layer = std::move(layer);
++}
++
++OutputLayer *SmechdapterOutput::outputLayer() const
++{
++    return m_layer.get();
++}
++
++} // namespace KWin
++
++#include "moc_smechdapter_output.cpp"
+diff --git a/src/backends/smechdapter/smechdapter_output.h b/src/backends/smechdapter/smechdapter_output.h
+new file mode 100755
+index 0000000..6d80ec5
+--- /dev/null
++++ b/src/backends/smechdapter/smechdapter_output.h
+@@ -0,0 +1,49 @@
++/*
++    SPDX-FileCopyrightText: 2026 Smech <smech@smech.xyz>
++    SPDX-License-Identifier: GPL-2.0-or-later
++    Based on the virtual backend: SPDX-FileCopyrightText: 2018 Roman Gilg <subdiff@gmail.com>
++*/
++#pragma once
++
++#include "core/backendoutput.h"
++
++#include <QTimer>
++
++#include <memory>
++
++namespace KWin
++{
++
++class OutputFrame;
++class SmechdapterBackend;
++
++class SmechdapterOutput : public BackendOutput
++{
++    Q_OBJECT
++
++public:
++    explicit SmechdapterOutput(SmechdapterBackend *backend);
++    ~SmechdapterOutput() override;
++
++    void init(const QSize &pixelSize, const QSize &physicalSizeInMM, int refreshMilliHz);
++
++    std::expected<void, OutputError> testPresentation(const std::shared_ptr<OutputFrame> &frame) override;
++    std::expected<void, OutputError> present(const QList<OutputLayer *> &layersToUpdate, const std::shared_ptr<OutputFrame> &frame) override;
++    void applyChanges(const OutputConfiguration &config) override;
++
++    void setOutputLayer(std::unique_ptr<OutputLayer> &&layer);
++    OutputLayer *outputLayer() const;
++
++    /** Starts listening to the HWC2 vsync events. Call once the backend owns a libhybris display. */
++    void startVsync();
++
++private:
++    void vblank(std::chrono::nanoseconds timestamp);
++
++    SmechdapterBackend *m_backend;
++    std::unique_ptr<OutputLayer> m_layer;
++    QTimer m_fallbackTimer;
++    std::shared_ptr<OutputFrame> m_frame;
++};
++
++} // namespace KWin
+diff --git a/src/backends/smechdapter/smechdapter_wlegl.h b/src/backends/smechdapter/smechdapter_wlegl.h
+new file mode 100755
+index 0000000..93787aa
+--- /dev/null
++++ b/src/backends/smechdapter/smechdapter_wlegl.h
+@@ -0,0 +1,50 @@
++/*
++    SPDX-FileCopyrightText: 2026 Smech <smech@smech.xyz>
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++#pragma once
++
++// The EGL_WL_bind_wayland_display extension is not in the headers KWin builds against (epoxy, and
++// KWin defines EGL_NO_PLATFORM_SPECIFIC_TYPES). The values are from the extension specification.
++
++#include <epoxy/egl.h>
++
++struct wl_display;
++struct wl_resource;
++
++#ifndef EGL_WAYLAND_BUFFER_WL
++#define EGL_WAYLAND_BUFFER_WL 0x31D5
++#endif
++#ifndef EGL_WAYLAND_PLANE_WL
++#define EGL_WAYLAND_PLANE_WL 0x31D6
++#endif
++
++namespace KWin
++{
++
++struct WaylandEglFunctions
++{
++    EGLBoolean (*bindWaylandDisplay)(EGLDisplay, wl_display *) = nullptr;
++    EGLBoolean (*unbindWaylandDisplay)(EGLDisplay, wl_display *) = nullptr;
++    EGLBoolean (*queryWaylandBuffer)(EGLDisplay, wl_resource *, EGLint, EGLint *) = nullptr;
++
++    bool complete() const
++    {
++        return bindWaylandDisplay && unbindWaylandDisplay && queryWaylandBuffer;
++    }
++
++    /** Resolved through the current EGL implementation, so it has to be called after libhybris' EGL is loaded. */
++    static const WaylandEglFunctions &get()
++    {
++        static const WaylandEglFunctions functions = []() {
++            WaylandEglFunctions f;
++            f.bindWaylandDisplay = reinterpret_cast<decltype(f.bindWaylandDisplay)>(eglGetProcAddress("eglBindWaylandDisplayWL"));
++            f.unbindWaylandDisplay = reinterpret_cast<decltype(f.unbindWaylandDisplay)>(eglGetProcAddress("eglUnbindWaylandDisplayWL"));
++            f.queryWaylandBuffer = reinterpret_cast<decltype(f.queryWaylandBuffer)>(eglGetProcAddress("eglQueryWaylandBufferWL"));
++            return f;
++        }();
++        return functions;
++    }
++};
++
++} // namespace KWin
+diff --git a/src/core/graphicsbuffer.cpp b/src/core/graphicsbuffer.cpp
+index c2d4a6e..143432a 100644
+--- a/src/core/graphicsbuffer.cpp
++++ b/src/core/graphicsbuffer.cpp
+@@ -96,6 +96,11 @@ const SinglePixelAttributes *GraphicsBuffer::singlePixelAttributes() const
+     return nullptr;
+ }
+ 
++wl_resource *GraphicsBuffer::waylandEglResource() const
++{
++    return nullptr;
++}
++
+ const HostMemoryAttributes *GraphicsBuffer::hostDataAttributes() const
+ {
+     return nullptr;
+diff --git a/src/core/graphicsbuffer.h b/src/core/graphicsbuffer.h
+index e40efbc..9b48d42 100644
+--- a/src/core/graphicsbuffer.h
++++ b/src/core/graphicsbuffer.h
+@@ -14,6 +14,8 @@
+ #include <sys/types.h>
+ #include <utility>
+ 
++struct wl_resource;
++
+ namespace KWin
+ {
+ 
+@@ -103,6 +105,11 @@ public:
+     virtual const ShmAttributes *shmAttributes() const;
+     virtual const SinglePixelAttributes *singlePixelAttributes() const;
+     virtual const HostMemoryAttributes *hostDataAttributes() const;
++    /**
++     * @returns the wl_buffer resource when the buffer belongs to an EGL_WL_bind_wayland_display
++     *          implementation (libhybris' android_wlegl), otherwise nullptr
++     */
++    virtual wl_resource *waylandEglResource() const;
+ 
+     /**
+      * @returns the drm format of the buffer.
+diff --git a/src/core/renderdevice.cpp b/src/core/renderdevice.cpp
+index 7daf7e8..fc11889 100644
+--- a/src/core/renderdevice.cpp
++++ b/src/core/renderdevice.cpp
+@@ -105,6 +105,16 @@ RenderDevice::RenderDevice(std::unique_ptr<UDmabufAllocator> &&allocator, std::u
+     m_allImportableFormats = getImportFormats(m_display.get(), m_vulkanDevice.get());
+ }
+ 
++RenderDevice::RenderDevice(std::unique_ptr<EglDisplay> &&display, const QString &name)
++    : m_display(std::move(display))
++    , m_vulkanInstance(nullptr)
++    , m_path(name)
++    , m_deviceId(0)
++{
++    fetchName();
++    m_allImportableFormats = getImportFormats(m_display.get(), nullptr);
++}
++
+ RenderDevice::~RenderDevice()
+ {
+ }
+@@ -131,7 +141,10 @@ dev_t RenderDevice::deviceId() const
+ 
+ GraphicsBufferAllocator *RenderDevice::allocator() const
+ {
+-    return m_udmabufAllocator ? m_udmabufAllocator.get() : m_device->allocator();
++    if (m_udmabufAllocator) {
++        return m_udmabufAllocator.get();
++    }
++    return m_device ? m_device->allocator() : nullptr;
+ }
+ 
+ EglDisplay *RenderDevice::eglDisplay() const
+diff --git a/src/core/renderdevice.h b/src/core/renderdevice.h
+index 866466a..e574dd6 100644
+--- a/src/core/renderdevice.h
++++ b/src/core/renderdevice.h
+@@ -35,6 +35,12 @@ class KWIN_EXPORT RenderDevice : public QObject
+ public:
+     explicit RenderDevice(std::unique_ptr<DrmDevice> &&device, std::unique_ptr<EglDisplay> &&display);
+     explicit RenderDevice(std::unique_ptr<UDmabufAllocator> &&allocator, std::unique_ptr<EglDisplay> &&display, dev_t deviceId);
++    /**
++     * Creates a RenderDevice that only wraps an already initialized EGL display, without a drm
++     * device, an allocator or Vulkan. Used by backends on Android-vendor devices (libhybris).
++     * allocator() returns nullptr for such a device.
++     */
++    explicit RenderDevice(std::unique_ptr<EglDisplay> &&display, const QString &name);
+     ~RenderDevice();
+ 
+     /**
+diff --git a/src/main_wayland.cpp b/src/main_wayland.cpp
+index 3f7ef26..5ce6bb5 100644
+--- a/src/main_wayland.cpp
++++ b/src/main_wayland.cpp
+@@ -11,6 +11,7 @@
+ #include "config-kwin.h"
+ 
+ #include "backends/drm/drm_backend.h"
++#include "backends/smechdapter/smechdapter_backend.h"
+ #include "backends/virtual/virtual_backend.h"
+ #include "backends/wayland/wayland_backend.h"
+ #include "compositor.h"
+@@ -360,6 +361,7 @@ int main(int argc, char *argv[])
+                                             i18n("The Wayland Display to use in windowed mode on platform Wayland."),
+                                             QStringLiteral("display"));
+     QCommandLineOption virtualFbOption(QStringLiteral("virtual"), i18n("Render to a virtual framebuffer."));
++    QCommandLineOption smechdapterOption(QStringLiteral("smechdapter"), i18n("Render through libhybris on an Android-vendor device."));
+     QCommandLineOption widthOption(QStringLiteral("width"),
+                                    i18n("The width for windowed mode. Default width is 1024."),
+                                    QStringLiteral("width"));
+@@ -431,6 +433,7 @@ int main(int argc, char *argv[])
+ #endif
+     parser.addOption(waylandDisplayOption);
+     parser.addOption(virtualFbOption);
++    parser.addOption(smechdapterOption);
+     parser.addOption(widthOption);
+     parser.addOption(heightOption);
+     parser.addOption(scaleOption);
+@@ -498,6 +501,7 @@ int main(int argc, char *argv[])
+ #endif
+         Wayland,
+         Virtual,
++        Smechdapter,
+     };
+ 
+     BackendType backendType;
+@@ -514,6 +518,8 @@ int main(int argc, char *argv[])
+ #endif
+     } else if (parser.isSet(waylandDisplayOption)) {
+         backendType = BackendType::Wayland;
++    } else if (parser.isSet(smechdapterOption)) {
++        backendType = BackendType::Smechdapter;
+     } else if (parser.isSet(virtualFbOption)) {
+         backendType = BackendType::Virtual;
+     } else {
+@@ -572,6 +578,10 @@ int main(int argc, char *argv[])
+         }
+         a.setOutputBackend(std::make_unique<KWin::DrmBackend>(a.session()));
+         break;
++    case BackendType::Smechdapter:
++        a.setSession(KWin::Session::create(KWin::Session::Type::Noop));
++        a.setOutputBackend(std::make_unique<KWin::SmechdapterBackend>());
++        break;
+     case BackendType::Virtual: {
+         auto outputBackend = std::make_unique<KWin::VirtualBackend>();
+         for (int i = 0; i < outputCount; ++i) {
+diff --git a/src/opengl/egldisplay.cpp b/src/opengl/egldisplay.cpp
+index 7922db9..e75216f 100644
+--- a/src/opengl/egldisplay.cpp
++++ b/src/opengl/egldisplay.cpp
+@@ -30,6 +30,14 @@
+ #define EGL_DEVICE_TYPE_CPU_EXT 0x3594
+ #endif
+ 
++// EGL_WL_bind_wayland_display tokens, not in the headers KWin builds against.
++#ifndef EGL_WAYLAND_BUFFER_WL
++#define EGL_WAYLAND_BUFFER_WL 0x31D5
++#endif
++#ifndef EGL_WAYLAND_PLANE_WL
++#define EGL_WAYLAND_PLANE_WL 0x31D6
++#endif
++
+ namespace KWin
+ {
+ 
+@@ -422,7 +430,7 @@ EGLImageKHR EglDisplay::importBufferAsImage(GraphicsBuffer *buffer,
+                                             YUVMatrixCoefficients coefficients,
+                                             EncodingRange range)
+ {
+-    Q_ASSERT(buffer->dmabufAttributes() || buffer->shmAttributes());
++    Q_ASSERT(buffer->dmabufAttributes() || buffer->shmAttributes() || buffer->waylandEglResource());
+ 
+     std::tuple key(buffer, coefficients, range);
+     auto it = m_importCache.find(key);
+@@ -431,7 +439,10 @@ EGLImageKHR EglDisplay::importBufferAsImage(GraphicsBuffer *buffer,
+     }
+ 
+     EGLImageKHR image = EGL_NO_IMAGE;
+-    if (buffer->dmabufAttributes()) {
++    if (buffer->waylandEglResource()) {
++        const EGLint attribs[] = {EGL_WAYLAND_PLANE_WL, 0, EGL_NONE};
++        image = createImage(EGL_NO_CONTEXT, EGL_WAYLAND_BUFFER_WL, reinterpret_cast<EGLClientBuffer>(buffer->waylandEglResource()), attribs);
++    } else     if (buffer->dmabufAttributes()) {
+         image = importDmaBufAsImage(*buffer->dmabufAttributes(), coefficients, range);
+         // On Nvidia, sampling from udmabuf just results in black,
+         // and on i915 there are glitches on some systems
+diff --git a/src/scene/opengl/texture.cpp b/src/scene/opengl/texture.cpp
+index 48ea4cc..cdbdf68 100644
+--- a/src/scene/opengl/texture.cpp
++++ b/src/scene/opengl/texture.cpp
+@@ -116,6 +116,11 @@ bool BufferTextureOpenGL::attach(GraphicsBuffer *buffer, const FileDescriptor &s
+         } else {
+             return loadShmTexture(buffer);
+         }
++    } else if (buffer->waylandEglResource()) {
++        if (EGLImageKHR image = m_renderDevice->eglDisplay()->importBufferAsImage(buffer, color->yuvCoefficients(), color->range())) {
++            return loadWaylandEglTexture(buffer, image);
++        }
++        return false;
+     } else if (buffer->singlePixelAttributes()) {
+         return loadSinglePixelTexture(buffer);
+     } else {
+@@ -136,6 +141,10 @@ void BufferTextureOpenGL::attach(GraphicsBuffer *buffer, const FileDescriptor &s
+         } else {
+             updateShmTexture(buffer, region);
+         }
++    } else if (buffer->waylandEglResource()) {
++        if (EGLImageKHR image = m_renderDevice->eglDisplay()->importBufferAsImage(buffer, color->yuvCoefficients(), color->range())) {
++            updateWaylandEglTexture(buffer, image);
++        }
+     } else if (buffer->singlePixelAttributes()) {
+         updateSinglePixelTexture(buffer);
+     } else {
+@@ -382,6 +391,31 @@ public:
+     FileDescriptor m_sync;
+ };
+ 
++bool BufferTextureOpenGL::loadWaylandEglTexture(GraphicsBuffer *buffer, EGLImageKHR image)
++{
++    auto texture = createTexture(image, buffer->size(), false);
++    if (!texture) {
++        return false;
++    }
++    m_texture = std::move(texture);
++    m_bufferType = BufferType::WaylandEgl;
++    m_size = buffer->size();
++    m_isFloatingPoint = false;
++    return true;
++}
++
++void BufferTextureOpenGL::updateWaylandEglTexture(GraphicsBuffer *buffer, EGLImageKHR image)
++{
++    if (Q_UNLIKELY(m_bufferType != BufferType::WaylandEgl)) {
++        reset();
++        loadWaylandEglTexture(buffer, image);
++        return;
++    }
++    m_texture->bind();
++    glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, image);
++    m_texture->unbind();
++}
++
+ bool BufferTextureOpenGL::loadUDmabufTexture(GraphicsBuffer *buffer, EGLImageKHR image)
+ {
+     const bool isExternal = m_renderDevice->eglDisplay()->isExternalOnly(buffer->shmAttributes()->format, DRM_FORMAT_MOD_LINEAR);
+diff --git a/src/scene/opengl/texture.h b/src/scene/opengl/texture.h
+index 58e91b7..04aef61 100644
+--- a/src/scene/opengl/texture.h
++++ b/src/scene/opengl/texture.h
+@@ -86,6 +86,8 @@ private:
+     void updateSinglePixelTexture(GraphicsBuffer *buffer);
+     bool loadUDmabufTexture(GraphicsBuffer *buffer, EGLImageKHR image);
+     void updateUDmabufTexture(GraphicsBuffer *buffer, EGLImageKHR image);
++    bool loadWaylandEglTexture(GraphicsBuffer *buffer, EGLImageKHR image);
++    void updateWaylandEglTexture(GraphicsBuffer *buffer, EGLImageKHR image);
+ 
+     enum class BufferType {
+         None,
+@@ -93,6 +95,7 @@ private:
+         DmaBuf,
+         SinglePixel,
+         UDmaBuf,
++        WaylandEgl,
+     };
+ 
+     BufferType m_bufferType = BufferType::None;
+diff --git a/src/wayland/display.cpp b/src/wayland/display.cpp
+index 92e2dc4..fd9e33c 100644
+--- a/src/wayland/display.cpp
++++ b/src/wayland/display.cpp
+@@ -208,6 +208,13 @@ ClientConnection *Display::createClient(int fd)
+     return ClientConnection::get(c);
+ }
+ 
++static Display::BufferResolver s_bufferResolver = nullptr;
++
++void Display::setBufferResolver(BufferResolver resolver)
++{
++    s_bufferResolver = resolver;
++}
++
+ GraphicsBuffer *Display::bufferForResource(wl_resource *resource)
+ {
+     if (auto buffer = LinuxDmaBufV1ClientBuffer::get(resource)) {
+@@ -216,6 +223,8 @@ GraphicsBuffer *Display::bufferForResource(wl_resource *resource)
+         return buffer;
+     } else if (auto buffer = SinglePixelClientBuffer::get(resource)) {
+         return buffer;
++    } else if (s_bufferResolver) {
++        return s_bufferResolver(resource);
+     } else {
+         Q_ASSERT_X(false, Q_FUNC_INFO, "Failed to find matching GraphicsBuffer for wl_resource");
+         return nullptr;
+diff --git a/src/wayland/display.h b/src/wayland/display.h
+index f11ae0f..482df2f 100644
+--- a/src/wayland/display.h
++++ b/src/wayland/display.h
+@@ -106,6 +106,11 @@ public:
+      * Returns the graphics buffer for the given @a resource, or @c null if there's no buffer.
+      */
+     static GraphicsBuffer *bufferForResource(wl_resource *resource);
++    /**
++     * Lets a backend resolve wl_buffer resources KWin does not know (libhybris' android_wlegl).
++     */
++    using BufferResolver = GraphicsBuffer *(*)(wl_resource *);
++    static void setBufferResolver(BufferResolver resolver);
+ 
+     /**
+      * Sets the default maximum size for connection buffers of new clients. The size is in bytes.

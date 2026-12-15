@@ -10,7 +10,10 @@
 #include "core/outputlayer.h"
 #include "core/renderbackend.h"
 #include "core/renderloop.h"
-#include "utils/vsyncsource.h"
+
+#include <QMetaObject>
+
+#include <cmath>
 
 namespace KWin
 {
@@ -18,16 +21,41 @@ namespace KWin
 SmechdapterOutput::SmechdapterOutput(SmechdapterBackend *backend)
     : BackendOutput()
     , m_backend(backend)
-    , m_vsyncMonitor(std::make_unique<VsyncSource>())
 {
-    // TODO(smechdapter-3): replace the timer based VsyncSource with the HWC2 vsync callback.
-    connect(m_vsyncMonitor.get(), &VsyncSource::vblankOccurred, this, &SmechdapterOutput::vblank);
+    // If HWC2 never delivers the vsync event (display off, driver hiccup), finish the frame anyway
+    // so the render loop does not stall.
+    m_fallbackTimer.setSingleShot(true);
+    connect(&m_fallbackTimer, &QTimer::timeout, this, [this]() {
+        vblank(std::chrono::steady_clock::now().time_since_epoch());
+    });
 }
 
-SmechdapterOutput::~SmechdapterOutput() = default;
+SmechdapterOutput::~SmechdapterOutput()
+{
+    if (auto hybris = m_backend->hybris()) {
+        hybris->setVsyncCallback(nullptr);
+    }
+}
+
+void SmechdapterOutput::startVsync()
+{
+    // The callback runs on a libhybris binder thread, so hop to the main thread.
+    m_backend->hybris()->setVsyncCallback([this](std::chrono::nanoseconds timestamp) {
+        QMetaObject::invokeMethod(this, [this, timestamp]() {
+            vblank(timestamp);
+        }, Qt::QueuedConnection);
+    });
+}
 
 void SmechdapterOutput::init(const QSize &pixelSize, const QSize &physicalSizeInMM, int refreshMilliHz)
 {
+    // Scale from the physical density, rounded to quarter steps. Falls back to 1 if the HAL gave no size.
+    qreal scale = 1.0;
+    if (physicalSizeInMM.width() > 0) {
+        const double dpi = pixelSize.width() / (physicalSizeInMM.width() / 25.4);
+        scale = std::clamp(std::round(dpi / 96.0 * 4.0) / 4.0, 1.0, 3.0);
+    }
+
     setInformation(Information{
         .name = QStringLiteral("HWC-1"),
         .physicalSize = physicalSizeInMM,
@@ -37,12 +65,12 @@ void SmechdapterOutput::init(const QSize &pixelSize, const QSize &physicalSizeIn
 
     auto mode = std::make_shared<OutputMode>(OutputModeline(pixelSize, refreshMilliHz, OutputModeline::Flag::Preferred));
     m_renderLoop->setRefreshRate(refreshMilliHz);
-    m_vsyncMonitor->setRefreshRate(refreshMilliHz);
+    m_fallbackTimer.setInterval(std::max(50, 3 * 1000000 / std::max(1, refreshMilliHz)));
     setState(State{
-        .scale = 1.5, // TODO(smechdapter-3): derive from the HWC2 dpi
+        .scale = scale,
         .modes = {mode},
         .currentMode = mode,
-        .scaleSetting = 1.5,
+        .scaleSetting = scale,
     });
 }
 
@@ -55,7 +83,9 @@ std::expected<void, OutputError> SmechdapterOutput::present(const QList<OutputLa
 {
     m_frame = frame;
     if (m_frame) {
-        m_vsyncMonitor->arm(m_frame->targetPageflipTime().time_since_epoch());
+        // Vsync events cost power, so only listen while a frame is waiting to be reported as presented.
+        m_backend->hybris()->setVsyncEnabled(true);
+        m_fallbackTimer.start();
     }
     return {};
 }
@@ -88,6 +118,8 @@ void SmechdapterOutput::applyChanges(const OutputConfiguration &config)
 void SmechdapterOutput::vblank(std::chrono::nanoseconds timestamp)
 {
     if (m_frame) {
+        m_fallbackTimer.stop();
+        m_backend->hybris()->setVsyncEnabled(false);
         m_frame->presented(timestamp, PresentationMode::VSync);
         m_frame.reset();
     }

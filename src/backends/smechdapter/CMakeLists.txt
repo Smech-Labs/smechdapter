@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 target_sources(kwin PRIVATE
     smechdapter_backend.cpp
+    smechdapter_buffer.cpp
     smechdapter_egl_backend.cpp
     smechdapter_hybris.cpp
     smechdapter_logging.cpp

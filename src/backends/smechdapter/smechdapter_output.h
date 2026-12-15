@@ -7,6 +7,8 @@
 
 #include "core/backendoutput.h"
 
+#include <QTimer>
+
 #include <memory>
 
 namespace KWin
@@ -14,7 +16,6 @@ namespace KWin
 
 class OutputFrame;
 class SmechdapterBackend;
-class VsyncSource;
 
 class SmechdapterOutput : public BackendOutput
 {
@@ -33,12 +34,15 @@ public:
     void setOutputLayer(std::unique_ptr<OutputLayer> &&layer);
     OutputLayer *outputLayer() const;
 
+    /** Starts listening to the HWC2 vsync events. Call once the backend owns a libhybris display. */
+    void startVsync();
+
 private:
     void vblank(std::chrono::nanoseconds timestamp);
 
     SmechdapterBackend *m_backend;
     std::unique_ptr<OutputLayer> m_layer;
-    std::unique_ptr<VsyncSource> m_vsyncMonitor;
+    QTimer m_fallbackTimer;
     std::shared_ptr<OutputFrame> m_frame;
 };
 

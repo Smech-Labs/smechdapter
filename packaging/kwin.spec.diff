@@ -1,0 +1,40 @@
+--- //wsl.localhost/FedoraLinux-45/home/smech/rpmbuild-kwin/SPECS/kwin.spec.orig	2026-12-15 14:19:46.237620000 +0200
++++ //wsl.localhost/FedoraLinux-45/home/smech/rpmbuild-kwin/SPECS/kwin.spec	2026-12-15 14:19:46.265625200 +0200
+@@ -1,6 +1,6 @@
+ Name:    kwin
+ Version: 6.8.4
+-Release: 1%{?dist}
++Release: 1%{?dist}.smechdapter1
+ Summary: KDE Window manager
+ 
+ License: BSD-2-Clause AND BSD-3-Clause AND CC0-1.0 AND GPL-2.0-only AND GPL-2.0-or-later AND GPL-3.0-only AND GPL-3.0-or-later AND LGPL-2.0-only AND LGPL-2.0-or-later AND LGPL-2.1-only AND LGPL-2.1-or-later AND LGPL-3.0-only AND (GPL-2.0-only OR GPL-3.0-only) AND (LGPL-2.1-only OR LGPL-3.0-only) AND MIT
+@@ -14,6 +14,9 @@
+ # macros
+ Source10: macros.kwin.in
+ 
++# smechdapter: KWin backend for libhybris devices (Smech Labs), https://github.com/Smech-Labs/smechdapter
++Patch900: smechdapter.patch
++
+ ## upstream patches
+ 
+ 
+@@ -67,6 +70,10 @@
+ BuildRequires:  wayland-protocols-devel
+ BuildRequires:  libxkbcommon-devel >= 0.4
+ BuildRequires:  pkgconfig(libinput) >= 0.10
++BuildRequires:  pkgconfig(libhwc2)
++BuildRequires:  pkgconfig(hwcomposer-egl)
++BuildRequires:  pkgconfig(hybris-egl-platform)
++BuildRequires:  android-headers-halium-devel
+ BuildRequires:  pkgconfig(libudev)
+ BuildRequires:  pkgconfig(xwayland)
+ BuildRequires:  pkgconfig(libevdev)
+@@ -294,6 +301,8 @@
+ 
+ 
+ %changelog
++* Tue Dec 15 2026 Smech <smech@smech.xyz> - 6.8.4-1.smechdapter1
++- Add the smechdapter backend (libhybris, HWC2) and the core changes it needs
+ * Tue Dec 01 2026 Steve Cossette <farchord@gmail.com> - 6.8.4-1
+ - 6.8.4
+ 

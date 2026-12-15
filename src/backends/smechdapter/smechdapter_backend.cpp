@@ -54,6 +54,7 @@ bool SmechdapterBackend::initialize()
 
     m_output = new SmechdapterOutput(this);
     m_output->init(m_hybris->pixelSize(), m_hybris->physicalSizeInMM(), m_hybris->refreshRateMilliHz());
+    m_output->startVsync();
     Q_EMIT outputAdded(m_output);
     Q_EMIT outputsQueried();
     return true;

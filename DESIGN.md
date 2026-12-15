@@ -27,7 +27,7 @@ Never run on a device. Stages 1 to 3 below are written; stages 4 and 5 are not. 
    texture, endFrame() blits it to the window and swaps.
 3. Output: dpi-derived scale, HWC2 vsync callback instead of the timer, rotation.
 4. Input (libinput over the kernel event devices) and a session without logind.
-5. Client buffers: see below.
+5. Client buffers: libhybris binds `android_wlegl` with `eglBindWaylandDisplayWL`; `SmechdapterWaylandBuffer` wraps those `wl_buffer`s and KWin imports them as `EGL_WAYLAND_BUFFER_WL` images.
 
 ## Known problems in KWin 6.8 that need a core patch
 

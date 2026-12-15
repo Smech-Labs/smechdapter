@@ -13,29 +13,36 @@ Fedora Rawhide. Pinned to **KWin 6.8.4**.
 | Part | State |
 | --- | --- |
 | Compiles into KWin 6.8.4 (`libkwin`, `kwin_wayland --smechdapter`) | yes, checked on x86_64 against libhybris headers |
-| HWC2 display bring-up (`smechdapter_hybris.cpp`) | written from libhybris' `test_common.cpp`, never run |
+| HWC2 display bring-up, power, size, refresh rate, DPI-derived scale | written, never run |
 | EGL window surface + blit to the HWC2 window | written, never run |
-| Display power, refresh rate, size and DPI from HWC2 | written, never run |
-| HWC2 vsync driving KWin's render loop | not done (timer based for now) |
+| HWC2 vsync driving KWin's render loop (with a fallback timer) | written, never run |
+| GPU Wayland clients through libhybris' `android_wlegl` (`eglBindWaylandDisplayWL`, `EGL_WAYLAND_BUFFER_WL` import) | written, never run |
+| Fedora aarch64 package | submitted to COPR [smech/hybris](https://copr.fedorainfracloud.org/coprs/smech/hybris/), result not yet checked |
 | Touch and key input | not done (no-op session, no input backend) |
-| GPU-accelerated Wayland clients | not done, see below |
 | Run on a real device | not done |
 
 Do not expect a working desktop from this yet.
 
 ## What is in here
 
-- `src/backends/smechdapter/`: the new backend. Copy it to `src/backends/smechdapter/` in a KWin 6.8.4 tree.
-- `patches/0001-smechdapter-core-and-wiring.patch`: the changes to KWin itself. A new `RenderDevice`
-  constructor that wraps an existing EGL display (KWin 6.8 otherwise needs a DRM/GBM render device),
-  a null-safe `allocator()`, the `add_subdirectory` line and the `--smechdapter` command-line option.
+- `src/backends/smechdapter/`: the new backend (copied to `src/backends/smechdapter/` in KWin).
+- `patches/smechdapter-kwin-6.8.4.patch`: everything as one patch against the KWin 6.8.4 tag: the new
+  backend plus the changes to KWin itself. `git apply` it, nothing else to copy.
+- `packaging/kwin.spec.diff`: the change to Fedora's `kwin.spec` that the COPR build uses.
 - `DESIGN.md`: how it works and what is still open.
+
+### Changes to KWin itself
+
+- `RenderDevice`: a constructor that wraps an existing EGL display (KWin 6.8 otherwise needs a DRM/GBM device), and a null-safe `allocator()`.
+- `GraphicsBuffer::waylandEglResource()`, used by `EglDisplay::importBufferAsImage()` (`EGL_WAYLAND_BUFFER_WL`) and by the OpenGL texture code, so libhybris buffers can be sampled.
+- `Display::setBufferResolver()`, a hook so a backend can turn its own `wl_buffer`s into `GraphicsBuffer`s.
+- `--smechdapter` command-line option and the CMake line.
 
 ## Building
 
 1. Install libhybris and its headers. Packages for Fedora aarch64 (and the specs) are in the COPR
    [smech/hybris](https://copr.fedorainfracloud.org/coprs/smech/hybris/).
-2. Get KWin 6.8.4, apply the patch, copy the backend in, and build as usual.
+2. Get KWin 6.8.4, `git apply patches/smechdapter-kwin-6.8.4.patch`, and build as usual.
 3. Run with libhybris' EGL instead of libglvnd's:
 
        LD_LIBRARY_PATH=/usr/lib64/libhybris-gl kwin_wayland --smechdapter
@@ -46,13 +53,13 @@ Do not expect a working desktop from this yet.
 
 `EGL_KHR_no_config_context` and `EGL_KHR_surfaceless_context`, because KWin creates its contexts that
 way. If a driver lacks them, the backend fails at startup with a message and needs a small patch.
+For GPU clients it also needs `EGL_WL_bind_wayland_display`; without it only `wl_shm` clients work.
 
-## The open problem: GPU clients
+## Known gaps
 
-Wayland clients normally share GPU buffers with KWin through dma-buf. libhybris' EGL has no dma-buf
-import, so only `wl_shm` buffers work today, and those are copied by the CPU. Making GPU clients fast
-means going through the libhybris Wayland-EGL path (`eglBindWaylandDisplayWL`). That decides whether
-this is usable on a phone, and it is the next big piece of work.
+- No input yet: touch and keys need a libinput backend and a session.
+- The GPU client path assumes RGBA buffers sample as `GL_TEXTURE_2D`; YUV buffers (video) would need `GL_TEXTURE_EXTERNAL_OES`.
+- No zero-copy path for KWin's own windows beyond the single blit.
 
 ## License
 

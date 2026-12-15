@@ -61,6 +61,7 @@ private:
 
     SmechdapterBackend *m_backend;
     ::EGLSurface m_surface = EGL_NO_SURFACE;
+    bool m_waylandBound = false;
     unsigned m_program = 0;
     unsigned m_vbo = 0;
     int m_positionLocation = -1;

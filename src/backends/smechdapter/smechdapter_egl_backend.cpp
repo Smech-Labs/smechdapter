@@ -11,9 +11,13 @@
 #include "opengl/glframebuffer.h"
 #include "opengl/gltexture.h"
 #include "smechdapter_backend.h"
+#include "smechdapter_buffer.h"
 #include "smechdapter_hybris.h"
+#include "wayland/display.h"
+#include "wayland_server.h"
 #include "smechdapter_logging.h"
 #include "smechdapter_output.h"
+#include "smechdapter_wlegl.h"
 
 #include <epoxy/gl.h>
 
@@ -87,6 +91,11 @@ SmechdapterEglBackend::~SmechdapterEglBackend()
     for (BackendOutput *output : m_backend->outputs()) {
         static_cast<SmechdapterOutput *>(output)->setOutputLayer(nullptr);
     }
+    if (m_waylandBound) {
+        Display::setBufferResolver(nullptr);
+        SmechdapterWaylandBuffer::setEglDisplay(EGL_NO_DISPLAY);
+        WaylandEglFunctions::get().unbindWaylandDisplay(eglDisplayObject()->handle(), static_cast<wl_display *>(*waylandServer()->display()));
+    }
     if (m_surface != EGL_NO_SURFACE) {
         eglDestroySurface(eglDisplayObject()->handle(), m_surface);
     }
@@ -131,6 +140,22 @@ bool SmechdapterEglBackend::init()
     // The blit program has to be created with the context current.
     if (!openglContext()->makeCurrent() || !createBlitProgram()) {
         return false;
+    }
+
+    // GPU clients: let libhybris' android_wlegl protocol create their buffers, and teach KWin to
+    // import them. Without this only wl_shm clients work.
+    if (eglDisplayObject()->hasExtension(QByteArrayLiteral("EGL_WL_bind_wayland_display")) && WaylandEglFunctions::get().complete()) {
+        wl_display *waylandDisplay = static_cast<wl_display *>(*waylandServer()->display());
+        if (WaylandEglFunctions::get().bindWaylandDisplay(display, waylandDisplay)) {
+            m_waylandBound = true;
+            SmechdapterWaylandBuffer::setEglDisplay(display);
+            Display::setBufferResolver(&SmechdapterWaylandBuffer::resolve);
+            qCInfo(KWIN_SMECHDAPTER) << "libhybris wayland-egl bound: GPU clients enabled";
+        } else {
+            qCWarning(KWIN_SMECHDAPTER, "eglBindWaylandDisplayWL failed (0x%x), only wl_shm clients will work", eglGetError());
+        }
+    } else {
+        qCWarning(KWIN_SMECHDAPTER, "EGL_WL_bind_wayland_display missing, only wl_shm clients will work");
     }
 
     for (BackendOutput *output : m_backend->outputs()) {
